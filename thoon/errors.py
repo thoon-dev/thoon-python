@@ -10,10 +10,17 @@ class ThoonError(RuntimeError):
 class HttpStatusError(ThoonError):
     """Raised when Thoon returns an unexpected HTTP status."""
 
-    def __init__(self, status: int, body: str) -> None:
+    def __init__(
+        self,
+        status: int,
+        body: str,
+        *,
+        retry_after_seconds: float | None = None,
+    ) -> None:
         super().__init__(f"thoon: http {status}: {body}")
         self.status = status
         self.body = body
+        self.retry_after_seconds = retry_after_seconds
 
 
 class ChecksumMismatchError(ThoonError):

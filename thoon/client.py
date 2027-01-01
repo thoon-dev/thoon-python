@@ -5,9 +5,14 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import tempfile
+import threading
+from collections import OrderedDict
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
@@ -22,7 +27,9 @@ from .http import (
     MAX_JSON_BYTES,
     Transport,
     default_transport,
+    get_header,
     open_following_redirects,
+    read_error_snippet,
     read_limited,
 )
 from .models import (
@@ -50,6 +57,60 @@ from .platform import (
 
 _SEMVER = re.compile(r"[vV]?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+.*)?")
 _DOWNLOAD_CHUNK_BYTES = 65536
+_MAX_ETAG_CACHE = 64
+
+_PII_BEARER = re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+_PII_MAC_HOME = re.compile(r"/Users/[^/\s:]+/")
+_PII_LINUX_HOME = re.compile(r"/home/[^/\s:]+/")
+_PII_WIN_HOME = re.compile(r"[A-Za-z]:\\Users\\[^\\\s:]+\\")
+_PII_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def _scrub_pii(text: str, max_bytes: int) -> str:
+    cleaned = _PII_BEARER.sub("Bearer [REDACTED]", text)
+    cleaned = _PII_MAC_HOME.sub("/Users/[REDACTED]/", cleaned)
+    cleaned = _PII_LINUX_HOME.sub("/home/[REDACTED]/", cleaned)
+    cleaned = _PII_WIN_HOME.sub(r"C:\\Users\\[REDACTED]\\", cleaned)
+    cleaned = _PII_EMAIL.sub("[REDACTED_EMAIL]", cleaned)
+    encoded = cleaned.encode("utf-8")
+    if len(encoded) > max_bytes:
+        cleaned = encoded[:max_bytes].decode("utf-8", errors="ignore")
+    return cleaned
+
+
+def _first_token_header(headers: Any, name: str) -> str | None:
+    raw = get_header(headers, name)
+    if not raw:
+        return None
+    for part in raw.split(","):
+        trimmed = part.strip()
+        if trimmed:
+            return trimmed
+    return None
+
+
+def _parse_retry_after(headers: Any, *, now: datetime | None = None) -> float | None:
+    raw = get_header(headers, "Retry-After")
+    if not raw:
+        return None
+    trimmed = raw.strip()
+    if not trimmed:
+        return None
+    first = trimmed.split(",", 1)[0].strip()
+    try:
+        seconds = float(first)
+    except ValueError:
+        seconds = float("nan")
+    if math.isfinite(seconds):
+        return max(0.0, seconds)
+    try:
+        dt = parsedate_to_datetime(trimmed)
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    ref = now if now is not None else datetime.now(timezone.utc)
+    return max(0.0, (dt - ref).total_seconds())
 
 
 def _version_key(version: str) -> tuple[Any, ...] | None:
@@ -74,9 +135,9 @@ def _is_newer(version: str, current: str) -> bool:
 def _read_skew(headers: Any) -> Skew | None:
     if headers is None:
         return None
-    min_version = headers.get("X-Thoon-Min-Version")
-    status = headers.get("X-Thoon-Skew-Status")
-    raw_offered = headers.get("X-Thoon-Offered")
+    min_version = _first_token_header(headers, "X-Thoon-Min-Version")
+    status = _first_token_header(headers, "X-Thoon-Skew-Status")
+    raw_offered = _first_token_header(headers, "X-Thoon-Offered")
     offered: bool | None = None
     if raw_offered == "1":
         offered = True
@@ -229,7 +290,12 @@ def _parse_github_release(payload: dict[str, Any]) -> Release:
 
 
 def _encode_query(params: dict[str, str]) -> str:
-    return urlencode(params, quote_via=quote)
+    return urlencode(params, safe="", quote_via=quote)
+
+
+def _http_error(status: int, body: str, headers: Any) -> HttpStatusError:
+    retry_after = _parse_retry_after(headers) if status in (429, 503) else None
+    return HttpStatusError(status, body, retry_after_seconds=retry_after)
 
 
 class ThoonClient:
@@ -274,7 +340,8 @@ class ThoonClient:
         self._base_url = base_url
         self._feed_base_url = feed_base_url
         self._transport: Transport = transport if transport is not None else default_transport
-        self._etags: dict[str, str] = {}
+        self._lock = threading.Lock()
+        self._etags: OrderedDict[str, str] = OrderedDict()
         self._telemetry_disabled = False
 
     def __enter__(self) -> ThoonClient:
@@ -285,6 +352,33 @@ class ThoonClient:
 
     def close(self) -> None:
         """Close hook for context-manager usage."""
+
+    def _get_etag(self, key: str) -> str | None:
+        with self._lock:
+            val = self._etags.get(key)
+            if val is not None:
+                self._etags.move_to_end(key)
+            return val
+
+    def _set_etag(self, key: str, value: str | None) -> None:
+        if not value:
+            return
+        trimmed = value.strip()
+        if not trimmed:
+            return
+        with self._lock:
+            self._etags[key] = trimmed
+            self._etags.move_to_end(key)
+            while len(self._etags) > _MAX_ETAG_CACHE:
+                self._etags.popitem(last=False)
+
+    def _is_telemetry_disabled(self) -> bool:
+        with self._lock:
+            return self._telemetry_disabled
+
+    def _disable_telemetry(self) -> None:
+        with self._lock:
+            self._telemetry_disabled = True
 
     def urls(self, channel: str | None = None) -> FeedUrls:
         """Return all canonical feed URLs for ``channel`` (defaults to client channel)."""
@@ -318,8 +412,8 @@ class ThoonClient:
             headers["X-License-Key"] = self.options.license_key
         if include_license:
             headers["X-Thoon-Client-Version"] = self.current_version
-        if etag:
-            headers["If-None-Match"] = etag
+        if etag and etag.strip():
+            headers["If-None-Match"] = etag.strip()
         return headers
 
     def check_update(
@@ -353,7 +447,9 @@ class ThoonClient:
             params["osVersion"] = os_version
         url = f"{base}?{_encode_query(params)}"
 
-        if_none_match = etag if etag is not None else self._etags.get(url)
+        if_none_match = etag.strip() if etag is not None and etag.strip() else (
+            None if etag is not None else self._get_etag(url)
+        )
         try:
             with open_following_redirects(
                 self._transport,
@@ -364,7 +460,8 @@ class ThoonClient:
                 timeout=self.timeout,
             ) as res:
                 skew = _read_skew(res.headers)
-                resp_etag = res.headers.get("ETag") if res.headers is not None else None
+                raw_etag = get_header(res.headers, "ETag")
+                resp_etag = raw_etag.strip() if raw_etag and raw_etag.strip() else None
                 status = getattr(res, "status", getattr(res, "code", 200))
                 if status == 204:
                     return UpdateResult(status="current", skew=skew, etag=resp_etag)
@@ -385,12 +482,13 @@ class ThoonClient:
                         notes=notes,
                     )
                 if not (200 <= status < 300):
-                    body = read_limited(res, MAX_JSON_BYTES).decode("utf-8", errors="replace")
-                    raise HttpStatusError(status, body)
+                    body = read_error_snippet(res)
+                    raise _http_error(status, body, res.headers)
                 raw = read_limited(res, MAX_JSON_BYTES).decode("utf-8")
         except HTTPError as err:
             skew = _read_skew(err.headers)
-            resp_etag = err.headers.get("ETag") if err.headers is not None else None
+            raw_etag = get_header(err.headers, "ETag")
+            resp_etag = raw_etag.strip() if raw_etag and raw_etag.strip() else None
             if err.code == 304:
                 err.close()
                 return UpdateResult(
@@ -398,9 +496,9 @@ class ThoonClient:
                     skew=skew,
                     etag=resp_etag or if_none_match,
                 )
-            body = read_limited(err, MAX_JSON_BYTES).decode("utf-8", errors="replace")
-            err.close()
             if err.code == 426:
+                body = read_limited(err, MAX_JSON_BYTES).decode("utf-8", errors="replace")
+                err.close()
                 min_v, lat_v, notes = _parse_426_details(body)
                 return UpdateResult(
                     status="manual_update_required",
@@ -409,10 +507,12 @@ class ThoonClient:
                     latest_version=lat_v,
                     notes=notes,
                 )
-            raise HttpStatusError(err.code, body) from err
+            body = read_error_snippet(err)
+            err.close()
+            raise _http_error(err.code, body, err.headers) from err
 
         if resp_etag:
-            self._etags[url] = resp_etag
+            self._set_etag(url, resp_etag)
 
         payload = _parse_json_object(raw)
         if source == "github_releases":
@@ -451,7 +551,9 @@ class ThoonClient:
             params["cursor"] = cursor
         url = f"{base}?{_encode_query(params)}" if params else base
 
-        if_none_match = etag if etag is not None else self._etags.get(url)
+        if_none_match = etag.strip() if etag is not None and etag.strip() else (
+            None if etag is not None else self._get_etag(url)
+        )
         try:
             with open_following_redirects(
                 self._transport,
@@ -461,7 +563,8 @@ class ThoonClient:
                 data=None,
                 timeout=self.timeout,
             ) as res:
-                resp_etag = res.headers.get("ETag") if res.headers is not None else None
+                raw_etag = get_header(res.headers, "ETag")
+                resp_etag = raw_etag.strip() if raw_etag and raw_etag.strip() else None
                 status = getattr(res, "status", getattr(res, "code", 200))
                 if status == 304:
                     return ChangelogPage(
@@ -472,11 +575,12 @@ class ThoonClient:
                         not_modified=True,
                     )
                 if not (200 <= status < 300):
-                    body = read_limited(res, MAX_JSON_BYTES).decode("utf-8", errors="replace")
-                    raise HttpStatusError(status, body)
+                    body = read_error_snippet(res)
+                    raise _http_error(status, body, res.headers)
                 raw = read_limited(res, MAX_JSON_BYTES).decode("utf-8")
         except HTTPError as err:
-            resp_etag = err.headers.get("ETag") if err.headers is not None else None
+            raw_etag = get_header(err.headers, "ETag")
+            resp_etag = raw_etag.strip() if raw_etag and raw_etag.strip() else None
             if err.code == 304:
                 err.close()
                 return ChangelogPage(
@@ -486,12 +590,12 @@ class ThoonClient:
                     etag=resp_etag or if_none_match,
                     not_modified=True,
                 )
-            body = read_limited(err, MAX_JSON_BYTES).decode("utf-8", errors="replace")
+            body = read_error_snippet(err)
             err.close()
-            raise HttpStatusError(err.code, body) from err
+            raise _http_error(err.code, body, err.headers) from err
 
         if resp_etag:
-            self._etags[url] = resp_etag
+            self._set_etag(url, resp_etag)
 
         payload = _parse_json_object(raw)
         raw_releases = payload.get("releases")
@@ -555,8 +659,8 @@ class ThoonClient:
             ) as res:
                 status = getattr(res, "status", getattr(res, "code", 200))
                 if not (200 <= status < 300):
-                    body = read_limited(res, MAX_JSON_BYTES).decode("utf-8", errors="replace")
-                    raise HttpStatusError(status, body)
+                    body = read_error_snippet(res)
+                    raise _http_error(status, body, res.headers)
                 while True:
                     chunk: bytes = res.read(_DOWNLOAD_CHUNK_BYTES)
                     if not chunk:
@@ -567,9 +671,9 @@ class ThoonClient:
                     hasher.update(chunk)
                     chunks.append(chunk)
         except HTTPError as err:
-            body = read_limited(err, MAX_JSON_BYTES).decode("utf-8", errors="replace")
+            body = read_error_snippet(err)
             err.close()
-            raise HttpStatusError(err.code, body) from err
+            raise _http_error(err.code, body, err.headers) from err
 
         actual = hasher.hexdigest()
         if not hmac.compare_digest(actual, expected):
@@ -608,10 +712,8 @@ class ThoonClient:
                     ) as res:
                         status = getattr(res, "status", getattr(res, "code", 200))
                         if not (200 <= status < 300):
-                            body = read_limited(res, MAX_JSON_BYTES).decode(
-                                "utf-8", errors="replace"
-                            )
-                            raise HttpStatusError(status, body)
+                            body = read_error_snippet(res)
+                            raise _http_error(status, body, res.headers)
                         while True:
                             chunk: bytes = res.read(_DOWNLOAD_CHUNK_BYTES)
                             if not chunk:
@@ -622,9 +724,9 @@ class ThoonClient:
                             hasher.update(chunk)
                             out.write(chunk)
                 except HTTPError as err:
-                    body = read_limited(err, MAX_JSON_BYTES).decode("utf-8", errors="replace")
+                    body = read_error_snippet(err)
                     err.close()
-                    raise HttpStatusError(err.code, body) from err
+                    raise _http_error(err.code, body, err.headers) from err
 
             actual = hasher.hexdigest()
             if not hmac.compare_digest(actual, expected):
@@ -646,7 +748,7 @@ class ThoonClient:
         reboot_reason: str | None = None,
     ) -> None:
         """Send a best-effort ``boot-ok`` telemetry event."""
-        if self._telemetry_disabled:
+        if self._is_telemetry_disabled():
             return
         payload: dict[str, Any] = {
             "version": self.current_version,
@@ -664,20 +766,20 @@ class ThoonClient:
 
     def report_crash(self, report: CrashReport) -> None:
         """Send a best-effort crash report to Crash Guard."""
-        if self._telemetry_disabled:
+        if self._is_telemetry_disabled():
             return
         payload: dict[str, Any] = {
             "version": self.current_version,
             "channel": self.channel,
             "platform": self.platform,
             "arch": self.arch,
-            "errorType": report.error_type,
-            "message": report.message,
+            "errorType": _scrub_pii(report.error_type, 256),
+            "message": _scrub_pii(report.message, 2048),
         }
         if report.signature is not None:
-            payload["signature"] = report.signature
+            payload["signature"] = _scrub_pii(report.signature, 256)
         if report.stack is not None:
-            payload["stack"] = report.stack
+            payload["stack"] = _scrub_pii(report.stack, 16384)
         if report.format is not None:
             payload["format"] = report.format
         if report.metadata is not None:
@@ -704,11 +806,12 @@ class ThoonClient:
             ) as res:
                 status = getattr(res, "status", getattr(res, "code", 200))
                 if status == 204:
-                    self._telemetry_disabled = True
+                    self._disable_telemetry()
                     return
-                body = read_limited(res, MAX_JSON_BYTES).decode("utf-8", errors="replace")
                 if not (200 <= status < 300):
-                    raise HttpStatusError(status, body)
+                    body = read_error_snippet(res)
+                    raise _http_error(status, body, res.headers)
+                body = read_limited(res, MAX_JSON_BYTES).decode("utf-8", errors="replace")
                 if status == 202 and body:
                     try:
                         parsed = json.loads(body)
@@ -719,8 +822,8 @@ class ThoonClient:
                         and parsed.get("accepted") is False
                         and parsed.get("reason") == "zero_telemetry"
                     ):
-                        self._telemetry_disabled = True
+                        self._disable_telemetry()
         except HTTPError as err:
-            body = read_limited(err, MAX_JSON_BYTES).decode("utf-8", errors="replace")
+            body = read_error_snippet(err)
             err.close()
-            raise HttpStatusError(err.code, body) from err
+            raise _http_error(err.code, body, err.headers) from err

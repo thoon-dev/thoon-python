@@ -531,6 +531,310 @@ class ThoonClientTest(unittest.TestCase):
         client.report_crash(CrashReport(error_type="E", message="m"))
         self.assertEqual(calls, 1)
 
+    def test_zero_telemetry_204_disables_subsequent_reports(self) -> None:
+        calls = 0
+
+        def zero_204(req: Request, timeout: float) -> _FakeResponse:
+            nonlocal calls
+            calls += 1
+            return _FakeResponse(body=b"", status=204)
+
+        client = ThoonClient(
+            ThoonOptions(org="acme", project="app", current_version="1.0.0"),
+            transport=zero_204,
+        )
+        client.report_crash(CrashReport(error_type="E", message="m"))
+        client.report_start()
+        self.assertEqual(calls, 1)
+
+    def test_post_redirects_301_302_303_vs_307_308(self) -> None:
+        from email.message import Message
+        from urllib.error import HTTPError
+
+        for code in (301, 302, 303):
+            seen: list[tuple[str, bytes | None, dict[str, str]]] = []
+
+            def transport_switch(
+                req: Request,
+                timeout: float,
+                status_code: int = code,
+                log: list[tuple[str, bytes | None, dict[str, str]]] = seen,
+            ) -> _FakeResponse:
+                log.append((req.get_method(), req.data, dict(req.header_items())))
+                if len(log) == 1:
+                    hdrs = Message()
+                    hdrs["Location"] = "https://api.thoon.dev/final"
+                    raise HTTPError(req.full_url, status_code, "Redirect", hdrs, io.BytesIO(b""))
+                return _FakeResponse(body=b'{"accepted":true}', status=202)
+
+            client = ThoonClient(
+                ThoonOptions(org="acme", project="app", current_version="1.0.0"),
+                transport=transport_switch,
+            )
+            client.report_start()
+            self.assertEqual(len(seen), 2)
+            self.assertEqual(seen[0][0], "POST")
+            self.assertIsNotNone(seen[0][1])
+            self.assertEqual(seen[1][0], "GET")
+            self.assertIsNone(seen[1][1])
+            lower_headers = {k.lower() for k in seen[1][2]}
+            self.assertNotIn("content-type", lower_headers)
+
+        for code in (307, 308):
+            seen2: list[tuple[str, bytes | None]] = []
+
+            def transport_keep(
+                req: Request,
+                timeout: float,
+                status_code: int = code,
+                log: list[tuple[str, bytes | None]] = seen2,
+            ) -> _FakeResponse:
+                log.append((req.get_method(), req.data))
+                if len(log) == 1:
+                    hdrs = Message()
+                    hdrs["Location"] = "https://api.thoon.dev/final"
+                    raise HTTPError(req.full_url, status_code, "Redirect", hdrs, io.BytesIO(b""))
+                return _FakeResponse(body=b'{"accepted":true}', status=202)
+
+            client = ThoonClient(
+                ThoonOptions(org="acme", project="app", current_version="1.0.0"),
+                transport=transport_keep,
+            )
+            client.report_start()
+            self.assertEqual(len(seen2), 2)
+            self.assertEqual(seen2[0][0], "POST")
+            self.assertEqual(seen2[1][0], "POST")
+            self.assertEqual(seen2[0][1], seen2[1][1])
+
+    def test_redirect_hop_limit_and_edge_locations(self) -> None:
+        # Exactly 5 redirects succeed
+        def five_hops(req: Request, timeout: float) -> _FakeResponse:
+            if req.full_url.endswith("/hop/5"):
+                return _FakeResponse(status=204)
+            if "/hop/" in req.full_url:
+                n = int(req.full_url.rsplit("/", 1)[1])
+                return _FakeResponse(status=302, headers={"Location": f"/hop/{n + 1}"})
+            return _FakeResponse(status=302, headers={"Location": "/hop/1"})
+
+        c5 = ThoonClient(
+            ThoonOptions(org="acme", project="app", current_version="1.0.0"),
+            transport=five_hops,
+        )
+        self.assertEqual(c5.check_update().status, "current")
+
+        # 6th redirect fails
+        def six_hops(req: Request, timeout: float) -> _FakeResponse:
+            if "/hop/" in req.full_url:
+                n = int(req.full_url.rsplit("/", 1)[1])
+                if n < 6:
+                    return _FakeResponse(status=302, headers={"Location": f"/hop/{n + 1}"})
+                return _FakeResponse(status=204)
+            return _FakeResponse(status=302, headers={"Location": "/hop/1"})
+
+        c6 = ThoonClient(
+            ThoonOptions(org="acme", project="app", current_version="1.0.0"),
+            transport=six_hops,
+        )
+        with self.assertRaises(RedirectError):
+            c6.check_update()
+
+        # Missing Location, malformed port, userinfo, and loopback -> remote HTTP
+        bad_locations = [
+            {},
+            {"Location": "https://api.thoon.dev:badport/x"},
+            {"Location": "https://user:pass@api.thoon.dev/x"},
+            {"Location": "http://evil.example.com/x"},
+        ]
+        for hdrs in bad_locations:
+            def bad_t(req: Request, timeout: float, h: dict[str, str] = hdrs) -> _FakeResponse:
+                return _FakeResponse(status=302, headers=h)
+
+            c_bad = ThoonClient(
+                ThoonOptions(
+                    org="acme",
+                    project="app",
+                    current_version="1.0.0",
+                    base_url="http://127.0.0.1:8080",
+                ),
+                transport=bad_t,
+            )
+            with self.assertRaises(RedirectError):
+                c_bad.check_update()
+
+    def test_comma_folded_skew_lowercase_headers_and_429_retry_after(self) -> None:
+        def skew_t(req: Request, timeout: float) -> _FakeResponse:
+            return _FakeResponse(
+                status=204,
+                headers={
+                    "x-thoon-min-version": "1.2.0, 1.2.0",
+                    "x-thoon-skew-status": "behind, behind",
+                    "x-thoon-offered": "1, 1",
+                },
+            )
+
+        c = ThoonClient(
+            ThoonOptions(org="acme", project="app", current_version="1.0.0"),
+            transport=skew_t,
+        )
+        res = c.check_update()
+        assert res.skew is not None
+        self.assertEqual(res.skew.min_version, "1.2.0")
+        self.assertEqual(res.skew.status, "behind")
+        self.assertIs(res.skew.offered, True)
+
+        # 429 with delta-seconds
+        def t429_sec(req: Request, timeout: float) -> _FakeResponse:
+            return _FakeResponse(status=429, headers={"retry-after": "33"}, body=b"slow down")
+
+        c429 = ThoonClient(
+            ThoonOptions(org="acme", project="app", current_version="1.0.0"),
+            transport=t429_sec,
+        )
+        with self.assertRaises(HttpStatusError) as ctx:
+            c429.check_update()
+        self.assertEqual(ctx.exception.status, 429)
+        self.assertEqual(ctx.exception.retry_after_seconds, 33.0)
+
+        # 429 with HTTP-date
+        from datetime import datetime, timedelta, timezone
+        from email.utils import format_datetime
+
+        future = datetime.now(timezone.utc) + timedelta(seconds=120)
+        http_date = format_datetime(future, usegmt=True)
+
+        def t429_date(req: Request, timeout: float) -> _FakeResponse:
+            return _FakeResponse(status=429, headers={"Retry-After": http_date}, body=b"wait")
+
+        c429d = ThoonClient(
+            ThoonOptions(org="acme", project="app", current_version="1.0.0"),
+            transport=t429_date,
+        )
+        with self.assertRaises(HttpStatusError) as ctx2:
+            c429d.check_update()
+        self.assertIsNotNone(ctx2.exception.retry_after_seconds)
+        assert ctx2.exception.retry_after_seconds is not None
+        self.assertGreater(ctx2.exception.retry_after_seconds, 100.0)
+
+    def test_oversized_200_and_500_responses(self) -> None:
+        big = b"x" * ((1 << 20) + 128)
+
+        c200 = ThoonClient(
+            ThoonOptions(org="acme", project="app", current_version="1.0.0"),
+            transport=lambda req, t: _FakeResponse(status=200, body=big),
+        )
+        with self.assertRaises(ThoonError):
+            c200.check_update()
+
+        c500 = ThoonClient(
+            ThoonOptions(org="acme", project="app", current_version="1.0.0"),
+            transport=lambda req, t: _FakeResponse(status=500, body=big),
+        )
+        with self.assertRaises(HttpStatusError) as ctx:
+            c500.check_update()
+        self.assertEqual(ctx.exception.status, 500)
+        self.assertLessEqual(len(ctx.exception.body), 4096)
+
+    def test_changelog_304_and_slash_encoding(self) -> None:
+        seen_urls: list[str] = []
+
+        def cl_t(req: Request, timeout: float) -> _FakeResponse:
+            seen_urls.append(req.full_url)
+            if req.get_header("If-none-match") == '"cl-1"':
+                return _FakeResponse(status=304, headers={"ETag": '"cl-1"'})
+            return _FakeResponse(
+                status=200,
+                headers={"ETag": '"cl-1"'},
+                body=b'{"channel":"stable","releases":[],"nextCursor":null}',
+            )
+
+        c = ThoonClient(
+            ThoonOptions(org="acme", project="app", current_version="1.0.0"),
+            transport=cl_t,
+        )
+        p1 = c.get_changelog(cursor="a/b c%d")
+        self.assertFalse(p1.not_modified)
+        self.assertIn("cursor=a%2Fb%20c%25d", seen_urls[0])
+        p2 = c.get_changelog(cursor="a/b c%d")
+        self.assertTrue(p2.not_modified)
+        self.assertEqual(p2.etag, '"cl-1"')
+
+    def test_download_max_bytes_and_5xx_cleanup(self) -> None:
+        asset = Asset(
+            platform="darwin",
+            arch="aarch64",
+            kind="full",
+            component="main",
+            file_name="app.bin",
+            sha256="a" * 64,
+            url="https://api.thoon.dev/r/1",
+        )
+        c_big = ThoonClient(
+            ThoonOptions(org="acme", project="app", current_version="1.0.0"),
+            transport=lambda req, t: _FakeResponse(status=200, body=b"0123456789"),
+        )
+        with self.assertRaises(ThoonError):
+            c_big.download_verified(asset, max_bytes=5)
+
+        c_500 = ThoonClient(
+            ThoonOptions(org="acme", project="app", current_version="1.0.0"),
+            transport=lambda req, t: _FakeResponse(status=502, body=b"bad gateway"),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest = Path(tmpdir) / "app.bin"
+            with self.assertRaises(HttpStatusError) as ctx:
+                c_500.download_verified_to_path(asset, dest)
+            self.assertEqual(ctx.exception.status, 502)
+            self.assertEqual(list(Path(tmpdir).iterdir()), [])
+
+    def test_multithreaded_client_and_crash_pii_scrubbing(self) -> None:
+        captured: list[dict[str, object]] = []
+        lock = threading.Lock()
+
+        def mt_transport(req: Request, timeout: float) -> _FakeResponse:
+            if req.get_method() == "POST":
+                assert req.data is not None
+                with lock:
+                    captured.append(json.loads(req.data.decode("utf-8")))
+                return _FakeResponse(status=202, body=b'{"accepted":true}')
+            return _FakeResponse(status=204, headers={"ETag": f'"{req.full_url}"'})
+
+        c = ThoonClient(
+            ThoonOptions(org="acme", project="app", current_version="1.0.0"),
+            transport=mt_transport,
+        )
+        errors: list[Exception] = []
+
+        def worker(i: int) -> None:
+            try:
+                c.check_update(variant=f"v{i}")
+            except ThoonError as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+
+        c.report_crash(
+            CrashReport(
+                error_type="ValueError",
+                message="User alice@example.com failed with Bearer tok_999 at /Users/alice/app.py",
+                stack=r"File /home/bob/main.py and C:\Users\carol\app.py",
+            )
+        )
+        self.assertEqual(len(captured), 1)
+        msg = str(captured[0]["message"])
+        stk = str(captured[0]["stack"])
+        self.assertNotIn("alice@example.com", msg)
+        self.assertNotIn("tok_999", msg)
+        self.assertNotIn("/Users/alice/", msg)
+        self.assertNotIn("/home/bob/", stk)
+        self.assertNotIn("carol", stk)
+        self.assertIn("[REDACTED_EMAIL]", msg)
+        self.assertIn("Bearer [REDACTED]", msg)
+
 
 if __name__ == "__main__":
     unittest.main()
