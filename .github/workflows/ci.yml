@@ -39,7 +39,8 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install ruff==0.9.6 mypy==1.15.0 build==1.2.2
+          cache-dependency-path: pyproject.toml
+      - run: pip install -e ".[dev]"
       - run: ruff check .
       - run: mypy --strict thoon
       - run: python -m build

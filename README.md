@@ -1,6 +1,6 @@
 # Thoon SDK for Python
 
-Update checks, verified streaming downloads, changelogs, and Crash Guard reports for Python apps published with [Thoon](https://docs.thoon.dev). Standard library only. Requires Python 3.10 or later.
+Update checks, verified streaming downloads, changelogs, and Crash Guard reports for Python desktop apps, CLIs, and embedded tools distributed with [Thoon](https://thoon.dev). Zero external runtime dependencies (standard library only). Requires Python 3.10+.
 
 > [!WARNING]
 > Experimental, before v1. The API can still change. The package is not on PyPI yet.
@@ -50,7 +50,7 @@ python -m unittest discover -s tests -v
 
 [TypeScript](https://github.com/thoon-dev/thoon-ts) · [Go](https://github.com/thoon-dev/thoon-go) · [Rust](https://github.com/thoon-dev/thoon-rs) · [Swift](https://github.com/thoon-dev/thoon-swift) · [.NET](https://github.com/thoon-dev/thoon-dotnet) · [Dart and Flutter](https://github.com/thoon-dev/thoon-dart) · [Java and Kotlin](https://github.com/thoon-dev/thoon-java) · [C++](https://github.com/thoon-dev/thoon-cpp)
 
-[Docs](https://docs.thoon.dev) · [CLI and GitHub Actions](https://github.com/thoon-dev/thoon) · [Examples](https://github.com/thoon-dev/examples)
+[Thoon](https://thoon.dev) · [Docs](https://docs.thoon.dev) · [CLI and GitHub Actions](https://github.com/thoon-dev/thoon) · [Examples](https://github.com/thoon-dev/examples)
 
 ## License
 
