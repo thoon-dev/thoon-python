@@ -1,6 +1,6 @@
 # Thoon SDK for Python
 
-Update checks, verified downloads and Crash Guard reports for Python apps that are published with [Thoon](https://thoon-docs.thoon.workers.dev). Standard library only. Needs Python 3.10 or later.
+Update checks, verified streaming downloads, changelogs, and Crash Guard reports for Python apps published with [Thoon](https://docs.thoon.dev). Standard library only. Requires Python 3.10 or later.
 
 > [!WARNING]
 > Experimental, before v1. The API can still change. The package is not on PyPI yet.
@@ -10,38 +10,47 @@ pip install git+https://github.com/thoon-dev/thoon-python
 ```
 
 ```python
-from thoon import ThoonClient, ThoonOptions
+from thoon import CrashReport, ThoonClient, ThoonOptions
 
-client = ThoonClient(ThoonOptions(
-    org="acme",
-    project="mytool",
-    current_version="1.2.0",
-    base_url="https://thoon-api.thoon.workers.dev",
-))
+with ThoonClient(
+    ThoonOptions(
+        org="acme",
+        project="mytool",
+        current_version="1.2.0",
+    )
+) as client:
+    update = client.check_update()
+    if update.status == "available" and update.asset:
+        # Streams to a temp file, verifies SHA-256, then atomically replaces the target.
+        client.download_verified_to_path(update.asset, "mytool-update.tar.gz")
+    elif update.status == "manual_update_required":
+        print("Manual update required:", update.minimum_version, update.notes)
 
-update = client.check_update()
-if update.status == "available" and update.asset:
-    # Raises ChecksumMismatchError if the SHA-256 differs
-    data = client.download_verified(update.asset)
-
-client.report_boot_ok()
+    changelog = client.get_changelog(limit=10)
+    client.report_start()
+    client.report_crash(CrashReport(error_type="RuntimeError", message="boom"))
 ```
 
-`base_url` defaults to `https://api.thoon.dev`, which is not live yet. Until it is, set it to `https://thoon-api.thoon.workers.dev`.
+## API Highlights
 
-Report a crash with `client.report_crash(CrashReport(error_type=..., message=..., signature=...))`.
+- `check_update(source="generic" | "github_releases", channel=None, etag=None, variant=None, component=None, os_version=None)` — supports `ETag` / `If-None-Match` (`status="not_modified"`), `X-Thoon-Offered`, and structured `426` (`minimum_version`, `latest_version`, `notes`).
+- `download_verified(asset)` and `download_verified_to_path(asset, dest_path)` — pre-validates SHA-256 (optional `sha256:` prefix) and Safe URL policy, strips sensitive headers on cross-origin redirects, refuses non-HTTP(S) and HTTPS→HTTP redirects (max 5 hops), and verifies incrementally.
+- `get_changelog(since=None, limit=None, cursor=None, channel=None, etag=None)` — paginated changelog with `ETag` / `304` support.
+- `urls(channel=None)` — single percent-encoded URL builder for all canonical Thoon feed endpoints.
+- `report_start(campaign=None, rollback_from_version=None, reboot_reason=None)` and `report_crash(CrashReport(...))` — optional `signature`; disables further telemetry when the server reports `zero_telemetry`.
+- Injectable `transport` parameter in `ThoonClient(...)` for testing without monkey-patching.
 
 ## Test
 
 ```bash
-python -m unittest discover -s tests
+python -m unittest discover -s tests -v
 ```
 
 ## Other languages
 
 [TypeScript](https://github.com/thoon-dev/thoon-ts) · [Go](https://github.com/thoon-dev/thoon-go) · [Rust](https://github.com/thoon-dev/thoon-rs) · [Swift](https://github.com/thoon-dev/thoon-swift) · [.NET](https://github.com/thoon-dev/thoon-dotnet) · [Dart and Flutter](https://github.com/thoon-dev/thoon-dart) · [Java and Kotlin](https://github.com/thoon-dev/thoon-java) · [C++](https://github.com/thoon-dev/thoon-cpp)
 
-[Docs](https://thoon-docs.thoon.workers.dev) · [CLI and GitHub Actions](https://github.com/thoon-dev/thoon) · [Examples](https://github.com/thoon-dev/examples)
+[Docs](https://docs.thoon.dev) · [CLI and GitHub Actions](https://github.com/thoon-dev/thoon) · [Examples](https://github.com/thoon-dev/examples)
 
 ## License
 

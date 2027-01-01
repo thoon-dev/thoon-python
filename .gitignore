@@ -3,4 +3,6 @@ __pycache__/
 build/
 dist/
 .venv/
+.mypy_cache/
+.ruff_cache/
 .DS_Store

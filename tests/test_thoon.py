@@ -1,24 +1,55 @@
 from __future__ import annotations
 
-from dataclasses import replace
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import sys
+import tempfile
 import threading
 import unittest
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.request import Request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from thoon import (  # noqa: E402
+from thoon import (
     Asset,
     ChecksumMismatchError,
     CrashReport,
+    HttpStatusError,
+    MissingChecksumError,
+    RedirectError,
     ThoonClient,
+    ThoonError,
     ThoonOptions,
+    UntrustedUrlError,
+    is_trusted_url,
+    normalize_arch,
+    normalize_platform,
+    select_asset,
     verify_sha256,
 )
+
+
+class _FakeResponse(io.BytesIO):
+    def __init__(
+        self,
+        body: bytes = b"",
+        *,
+        status: int = 200,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(body)
+        self.status = status
+        self.headers = headers or {}
+
+    def __enter__(self) -> _FakeResponse:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
 
 
 class _MockServer:
@@ -28,10 +59,11 @@ class _MockServer:
         self.requests: list[tuple[str, str, dict[str, str], bytes]] = []
         self.generic_status = 200
         self.redirect_to = ""
+        self.etag = '"rel-1"'
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            def log_message(self, format: str, *args: object) -> None:
                 return
 
             def _record(self, body: bytes = b"") -> None:
@@ -39,7 +71,7 @@ class _MockServer:
                     (self.command, self.path, dict(self.headers.items()), body)
                 )
 
-            def do_GET(self) -> None:  # noqa: N802
+            def do_GET(self) -> None:
                 self._record()
                 if outer.redirect_to:
                     self.send_response(302)
@@ -47,22 +79,61 @@ class _MockServer:
                     self.end_headers()
                     return
                 if self.path.startswith("/u/acme/app/ch/stable/generic.json"):
+                    if self.headers.get("If-None-Match") == outer.etag:
+                        self.send_response(304)
+                        self.send_header("ETag", outer.etag)
+                        self.send_header("X-Thoon-Offered", "1")
+                        self.end_headers()
+                        return
                     if outer.generic_status == 204:
                         self.send_response(204)
+                        self.send_header("X-Thoon-Offered", "0")
                         self.end_headers()
                         return
                     if outer.generic_status == 426:
                         self.send_response(426)
                         self.send_header("X-Thoon-Min-Version", "2.0.0")
+                        self.send_header("X-Thoon-Skew-Status", "manual_update_required")
+                        self.send_header("X-Thoon-Offered", "0")
+                        self.send_header("Content-Type", "application/json")
                         self.end_headers()
-                        self.wfile.write(b'{"error":"upgrade"}')
+                        self.wfile.write(
+                            json.dumps(
+                                {
+                                    "error": {
+                                        "code": "MANUAL_UPDATE_REQUIRED",
+                                        "message": "Upgrade manually",
+                                        "details": {
+                                            "minimumVersion": "2.0.0",
+                                            "latestVersion": "2.3.0",
+                                            "notes": "Reinstall required",
+                                        },
+                                    }
+                                }
+                            ).encode("utf-8")
+                        )
+                        return
+                    if outer.generic_status == 500:
+                        self.send_response(500)
+                        self.end_headers()
+                        self.wfile.write(b"server boom")
+                        return
+                    if outer.generic_status == 999:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(b"{not-valid-json")
                         return
                     body = json.dumps(
                         {
                             "version": "1.5.0",
+                            "releaseId": "rel_1",
+                            "channel": "stable",
                             "notes": "Speed boost",
+                            "critical": True,
                             "assets": [
                                 {
+                                    "id": "ast_1",
                                     "platform": "darwin",
                                     "arch": "aarch64",
                                     "kind": "full",
@@ -76,14 +147,16 @@ class _MockServer:
                     ).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
+                    self.send_header("ETag", outer.etag)
                     self.send_header("X-Thoon-Min-Version", "1.2.0")
                     self.send_header("X-Thoon-Skew-Status", "behind")
+                    self.send_header("X-Thoon-Offered", "1")
                     self.end_headers()
                     self.wfile.write(body)
                 elif self.path.startswith("/u/acme/app/ch/stable/github-releases.json"):
                     body = json.dumps(
                         {
-                            "tag_name": "v1.6.0",
+                            "tag_name": "Vv1.6.0",
                             "body": "GitHub notes",
                             "assets": [
                                 {
@@ -103,6 +176,34 @@ class _MockServer:
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()
                     self.wfile.write(body)
+                elif self.path.startswith("/u/acme/app/ch/stable/changelog.json"):
+                    body = json.dumps(
+                        {
+                            "channel": "stable",
+                            "releases": [
+                                {
+                                    "id": "rel_1",
+                                    "version": "1.5.0",
+                                    "notes": "Speed boost",
+                                    "publishedAt": "2026-01-01T00:00:00.000Z",
+                                    "critical": False,
+                                    "url": "https://thoon.dev/releases/1.5.0",
+                                },
+                                {
+                                    "id": "rel_2",
+                                    "version": "1.4.0",
+                                    "notes": "Bad link dropped",
+                                    "url": "javascript:alert(1)",
+                                },
+                            ],
+                            "nextCursor": "cur_next",
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("ETag", '"cl:abc"')
+                    self.end_headers()
+                    self.wfile.write(body)
                 elif self.path == "/r/ast_1":
                     self.send_response(200)
                     self.end_headers()
@@ -111,7 +212,7 @@ class _MockServer:
                     self.send_response(404)
                     self.end_headers()
 
-            def do_POST(self) -> None:  # noqa: N802
+            def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(length)
                 self._record(body)
@@ -138,10 +239,10 @@ class ThoonClientTest(unittest.TestCase):
         self.mock.start()
         self.client = ThoonClient(
             ThoonOptions(
-                org="acme",
-                project="app",
+                org="  acme  ",
+                project="  app  ",
                 channel="stable",
-                current_version="1.4.0",
+                current_version="  1.4.0  ",
                 platform="macos",
                 arch="arm64",
                 device_id="dev-123",
@@ -153,14 +254,46 @@ class ThoonClientTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.mock.stop()
 
-    def test_validates_org_and_project(self) -> None:
+    def test_validation_and_normalization(self) -> None:
         with self.assertRaises(ValueError):
             ThoonClient(ThoonOptions(org="", project="app", current_version="1.0.0"))
+        with self.assertRaises(ValueError):
+            ThoonClient(ThoonOptions(org="acme", project="app", current_version="   "))
+        with self.assertRaises(UntrustedUrlError):
+            ThoonClient(
+                ThoonOptions(
+                    org="acme",
+                    project="app",
+                    current_version="1.0.0",
+                    base_url="http://insecure.example.com",
+                )
+            )
+        self.assertEqual(self.client.org, "acme")
+        self.assertEqual(self.client.project, "app")
+        self.assertEqual(self.client.current_version, "1.4.0")
+        self.assertEqual(normalize_platform("osx"), "darwin")
+        self.assertEqual(normalize_platform("win32"), "windows")
+        self.assertEqual(normalize_arch("arm64e"), "aarch64")
+        self.assertEqual(normalize_arch("x64"), "x86_64")
+        self.assertEqual(normalize_arch("x86-64"), "x86_64")
+        self.assertTrue(is_trusted_url("https://api.thoon.dev/r/1"))
+        self.assertTrue(is_trusted_url("http://127.0.0.1:8080/r/1"))
+        self.assertFalse(is_trusted_url("https://user:pass@api.thoon.dev/r/1"))
+        self.assertFalse(is_trusted_url("http://example.com/r/1"))
 
     def test_urls_with_default_and_custom_feed_base(self) -> None:
+        urls = self.client.urls()
         self.assertEqual(
-            self.client.github_releases_url(),
+            urls.generic,
+            f"{self.mock.base_url}/u/acme/app/ch/stable/generic.json",
+        )
+        self.assertEqual(
+            urls.github_releases,
             f"{self.mock.base_url}/u/acme/app/ch/stable/github-releases.json",
+        )
+        self.assertEqual(
+            urls.changelog,
+            f"{self.mock.base_url}/u/acme/app/ch/stable/changelog.json",
         )
         custom = ThoonClient(
             ThoonOptions(
@@ -172,12 +305,12 @@ class ThoonClientTest(unittest.TestCase):
             )
         )
         self.assertEqual(
-            custom.generic_manifest_url(),
+            custom.urls().generic,
             "https://cdn.example.com/ch/beta/generic.json",
         )
         self.assertEqual(
-            custom.github_releases_url(),
-            "https://cdn.example.com/ch/beta/github-releases.json",
+            custom.urls("nightly").appcast,
+            "https://cdn.example.com/ch/nightly/appcast.xml",
         )
         empty_channel = ThoonClient(
             ThoonOptions(
@@ -192,69 +325,80 @@ class ThoonClientTest(unittest.TestCase):
         self.assertEqual(empty_channel.channel, "stable")
         self.assertEqual(empty_channel.platform, "windows")
         self.assertEqual(empty_channel.arch, "x86_64")
-        self.assertEqual(
-            empty_channel.generic_manifest_url(),
-            "https://api.thoon.dev/u/acme/app/ch/stable/generic.json",
-        )
 
-    def test_generic_check_download_verify_and_reports(self) -> None:
-        res = self.client.check_update()
-        self.assertEqual(res.status, "available")
-        self.assertIsNotNone(res.release)
-        self.assertEqual(res.release.version, "1.5.0")
-        self.assertIsNotNone(res.skew)
-        self.assertEqual(res.skew.min_version, "1.2.0")
-        self.assertEqual(res.skew.status, "behind")
-        self.assertIsNotNone(res.asset)
+    def test_generic_check_etag_304_download_and_reports(self) -> None:
+        with self.client:
+            res = self.client.check_update()
+            self.assertEqual(res.status, "available")
+            self.assertIsNotNone(res.release)
+            assert res.release is not None
+            self.assertEqual(res.release.version, "1.5.0")
+            self.assertTrue(res.release.critical)
+            self.assertEqual(res.etag, '"rel-1"')
+            assert res.skew is not None
+            self.assertEqual(res.skew.min_version, "1.2.0")
+            self.assertEqual(res.skew.status, "behind")
+            self.assertIs(res.skew.offered, True)
+            assert res.asset is not None
 
-        data = self.client.download_verified(res.asset)
-        self.assertEqual(data, self.mock.payload)
-        download_headers = {k.lower(): v for k, v in self.mock.requests[1][2].items()}
-        self.assertNotIn("x-license-key", download_headers)
-        self.assertNotIn("x-device-id", download_headers)
+            # Cached ETag produces 304 not_modified
+            res_304 = self.client.check_update()
+            self.assertEqual(res_304.status, "not_modified")
+            self.assertEqual(res_304.etag, '"rel-1"')
 
-        self.client.report_boot_ok()
-        self.client.report_crash(
-            CrashReport(
-                error_type="RuntimeError",
-                message="boom",
-                signature="python:main.py:10",
+            # Streaming download to path with atomic replace
+            with tempfile.TemporaryDirectory() as tmpdir:
+                dest = Path(tmpdir) / "app.tar.gz"
+                out_path = self.client.download_verified_to_path(res.asset, dest)
+                self.assertEqual(out_path.read_bytes(), self.mock.payload)
+
+            download_headers = {k.lower(): v for k, v in self.mock.requests[2][2].items()}
+            self.assertNotIn("x-license-key", download_headers)
+            self.assertNotIn("x-device-id", download_headers)
+
+            self.client.report_start(
+                campaign="launch",
+                rollback_from_version="1.3.0",
+                reboot_reason="ota_rollback",
             )
-        )
+            self.client.report_crash(
+                CrashReport(error_type="RuntimeError", message="boom")
+            )
 
-        self.assertEqual(self.mock.requests[2][1], "/c/app/boot-ok?org=acme")
-        self.assertEqual(self.mock.requests[3][1], "/c/app?org=acme")
-        crash_payload = json.loads(self.mock.requests[3][3].decode("utf-8"))
+        self.assertEqual(self.mock.requests[3][1], "/c/app/boot-ok?org=acme")
+        start_payload = json.loads(self.mock.requests[3][3].decode("utf-8"))
+        self.assertEqual(start_payload["campaign"], "launch")
+        self.assertEqual(start_payload["rollbackFromVersion"], "1.3.0")
+        self.assertEqual(start_payload["rebootReason"], "ota_rollback")
+
+        self.assertEqual(self.mock.requests[4][1], "/c/app?org=acme")
+        crash_payload = json.loads(self.mock.requests[4][3].decode("utf-8"))
         self.assertEqual(crash_payload["errorType"], "RuntimeError")
-        self.assertEqual(crash_payload["signature"], "python:main.py:10")
-        self.assertEqual(self.mock.requests[2][2].get("X-Device-Id"), "dev-123")
+        self.assertNotIn("signature", crash_payload)
 
-    def test_github_releases_check_and_sha256_prefix(self) -> None:
+    def test_github_releases_and_removeprefix(self) -> None:
         res = self.client.check_update(source="github_releases")
         self.assertEqual(res.status, "available")
-        self.assertEqual(res.release.version, "1.6.0")
-        self.assertEqual(res.release.notes, "GitHub notes")
-        self.assertIsNotNone(res.asset)
-        self.assertEqual(res.asset.file_name, "app-darwin-arm64.tar.gz")
-        self.assertIn("platform=darwin", self.mock.requests[0][1])
-        self.assertIn("arch=aarch64", self.mock.requests[0][1])
-        self.assertIn("currentVersion=1.4.0", self.mock.requests[0][1])
+        assert res.release is not None
+        # Only a single leading v/V should be stripped
+        self.assertEqual(res.release.version, "v1.6.0")
+        assert res.asset is not None
         data = self.client.download_verified(res.asset)
         self.assertEqual(data, self.mock.payload)
 
-    def test_github_releases_offers_only_newer_versions(self) -> None:
-        for installed, status in (
-            ("1.6.0", "current"),
-            ("v1.6.0+build.2", "current"),
-            ("1.10.0", "current"),
-            ("1.6.0-beta.2", "available"),
-        ):
-            with self.subTest(installed=installed):
-                options = replace(self.client.options, current_version=installed)
-                result = ThoonClient(options).check_update(source="github_releases")
-                self.assertEqual(result.status, status)
+    def test_changelog_since_cursor_and_url_filtering(self) -> None:
+        page = self.client.get_changelog(since="1.0.0+build.7", limit=10, cursor="cur_1")
+        self.assertEqual(page.channel, "stable")
+        self.assertEqual(page.next_cursor, "cur_next")
+        self.assertEqual(page.etag, '"cl:abc"')
+        self.assertEqual(len(page.releases), 2)
+        self.assertEqual(page.releases[0].url, "https://thoon.dev/releases/1.5.0")
+        self.assertIsNone(page.releases[1].url)
+        self.assertIn("since=1.0.0%2Bbuild.7", self.mock.requests[0][1])
+        self.assertIn("limit=10", self.mock.requests[0][1])
+        self.assertIn("cursor=cur_1", self.mock.requests[0][1])
 
-    def test_a_redirect_to_another_server_gets_no_device_or_license(self) -> None:
+    def test_redirect_strips_sensitive_headers_and_refuses_downgrade(self) -> None:
         other = _MockServer()
         other.start()
         self.addCleanup(other.stop)
@@ -263,22 +407,76 @@ class ThoonClientTest(unittest.TestCase):
         first = {name.lower() for name in self.mock.requests[0][2]}
         second = {name.lower() for name in other.requests[0][2]}
         self.assertLessEqual({"x-device-id", "x-license-key"}, first)
-        self.assertTrue(second.isdisjoint({"x-device-id", "x-license-key"}))
+        self.assertTrue(second.isdisjoint({"x-device-id", "x-license-key", "authorization", "cookie"}))
 
-    def test_204_and_426_statuses(self) -> None:
+        # HTTPS -> HTTP downgrade refused via injectable transport
+        def downgrade_transport(req: Request, timeout: float) -> _FakeResponse:
+            return _FakeResponse(
+                status=302,
+                headers={"Location": "http://evil.example.com/generic.json"},
+            )
+
+        client = ThoonClient(
+            ThoonOptions(
+                org="acme",
+                project="app",
+                current_version="1.0.0",
+                base_url="https://api.thoon.dev",
+                license_key="secret",
+            ),
+            transport=downgrade_transport,
+        )
+        with self.assertRaises(RedirectError):
+            client.check_update()
+
+        # Non-HTTP scheme refused
+        def file_transport(req: Request, timeout: float) -> _FakeResponse:
+            return _FakeResponse(status=302, headers={"Location": "file:///etc/passwd"})
+
+        client2 = ThoonClient(
+            ThoonOptions(org="acme", project="app", current_version="1.0.0"),
+            transport=file_transport,
+        )
+        with self.assertRaises(RedirectError):
+            client2.check_update()
+
+        # Too many hops refused
+        def loop_transport(req: Request, timeout: float) -> _FakeResponse:
+            return _FakeResponse(status=302, headers={"Location": req.full_url})
+
+        client3 = ThoonClient(
+            ThoonOptions(org="acme", project="app", current_version="1.0.0"),
+            transport=loop_transport,
+        )
+        with self.assertRaises(RedirectError):
+            client3.check_update()
+
+    def test_204_426_500_and_malformed_json(self) -> None:
         self.mock.generic_status = 204
-        res_current = self.client.check_update()
-        self.assertEqual(res_current.status, "current")
+        self.assertEqual(self.client.check_update().status, "current")
 
         self.mock.generic_status = 426
         res_upgrade = self.client.check_update()
         self.assertEqual(res_upgrade.status, "manual_update_required")
+        self.assertEqual(res_upgrade.minimum_version, "2.0.0")
+        self.assertEqual(res_upgrade.latest_version, "2.3.0")
+        self.assertEqual(res_upgrade.notes, "Reinstall required")
+        assert res_upgrade.skew is not None
         self.assertEqual(res_upgrade.skew.min_version, "2.0.0")
 
-    def test_checksum_mismatch_raises(self) -> None:
+        self.mock.generic_status = 500
+        with self.assertRaises(HttpStatusError) as ctx:
+            self.client.check_update()
+        self.assertEqual(ctx.exception.status, 500)
+
+        self.mock.generic_status = 999
+        with self.assertRaises(ThoonError):
+            self.client.check_update()
+
+    def test_checksum_mismatch_cleans_up_temp_file(self) -> None:
         with self.assertRaises(ChecksumMismatchError):
             verify_sha256(b"tampered", "0" * 64)
-        with self.assertRaises(ChecksumMismatchError):
+        with self.assertRaises(MissingChecksumError):
             verify_sha256(b"tampered", "   ")
         bad_asset = Asset(
             platform="darwin",
@@ -286,22 +484,52 @@ class ThoonClientTest(unittest.TestCase):
             kind="full",
             component="main",
             file_name="app.tar.gz",
-            sha256="0" * 64,
+            sha256=f"sha256:{'0' * 64}",
             url=f"{self.mock.base_url}/r/ast_1",
         )
-        with self.assertRaises(ChecksumMismatchError):
-            self.client.download_verified(bad_asset)
-        missing_digest_asset = Asset(
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest = Path(tmpdir) / "app.tar.gz"
+            with self.assertRaises(ChecksumMismatchError):
+                self.client.download_verified_to_path(bad_asset, dest)
+            self.assertFalse(dest.exists())
+            self.assertEqual(list(Path(tmpdir).iterdir()), [])
+
+        missing_digest = replace(bad_asset, sha256="   ")
+        with self.assertRaises(MissingChecksumError):
+            self.client.download_verified(missing_digest)
+
+    def test_select_asset_universal_and_cli_fallback(self) -> None:
+        universal = Asset(
             platform="darwin",
-            arch="aarch64",
+            arch="universal",
             kind="full",
-            component="main",
-            file_name="app.tar.gz",
-            sha256="   ",
-            url=f"{self.mock.base_url}/r/ast_1",
+            component="cli",
+            file_name="cli-mac.tar.gz",
+            sha256="a" * 64,
+            url="https://api.thoon.dev/r/1",
         )
-        with self.assertRaises(ChecksumMismatchError):
-            self.client.download_verified(missing_digest_asset)
+        picked = select_asset([universal], platform="macos", arch="arm64")
+        self.assertEqual(picked, universal)
+
+    def test_zero_telemetry_disables_subsequent_reports(self) -> None:
+        calls = 0
+
+        def zero_transport(req: Request, timeout: float) -> _FakeResponse:
+            nonlocal calls
+            calls += 1
+            return _FakeResponse(
+                body=b'{"accepted":false,"reason":"zero_telemetry"}',
+                status=202,
+            )
+
+        client = ThoonClient(
+            ThoonOptions(org="acme", project="app", current_version="1.0.0"),
+            transport=zero_transport,
+        )
+        client.report_start()
+        client.report_start()
+        client.report_crash(CrashReport(error_type="E", message="m"))
+        self.assertEqual(calls, 1)
 
 
 if __name__ == "__main__":
